@@ -1,0 +1,44 @@
+# ==============================================================================
+# .dockerignore — исключения из контекста сборки Docker
+# ==============================================================================
+
+# Git
+.git
+.gitignore
+.gitattributes
+.github/
+
+# IDE и агенты
+.idea/
+.vscode/
+.editorconfig
+.claude/
+.agents/
+
+# Docker (не нужны внутри образа)
+docker/
+docker-compose*.yml
+Makefile
+.dockerignore
+
+# Документация
+docs/
+*.md
+LICENSE
+
+# Переменные окружения (секреты!)
+.env
+.env.*
+
+# Собирается внутри образа
+tmp/
+bin/
+
+# Тесты
+*_test.go
+coverage.out
+
+# Логи и OS
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,20 @@
+# Air следит за кодом и пересобирает приложение после каждой правки
+root = "."
+tmp_dir = "tmp/api"
+
+[build]
+  # -N -l — без оптимизаций: иначе отладчик не видит часть переменных
+  cmd = "go build -gcflags='all=-N -l' -o ./tmp/api/main ./cmd/api"
+  entrypoint = ["dlv", "exec", "./tmp/api/main", "--headless", "--listen=:2345", "--api-version=2", "--accept-multiclient", "--continue"]
+  include_ext = ["go", "html", "tmpl"]
+  exclude_dir = ["tmp", "cmd/worker", "cmd/migrate", "migrations"]
+  exclude_regex = ["_test\\.go$"]
+  # Опрос файлов: на Mac Docker не всегда передаёт событие об изменении
+  poll = true
+  poll_interval = 500
+  stop_on_error = true
+  send_interrupt = true
+  kill_delay = "1s"
+
+[misc]
+  clean_on_exit = true

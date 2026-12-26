@@ -1,0 +1,167 @@
+services:
+  # Сайт на Nuxt. Браузер видит только его: запросы /api/** Nuxt передаёт в Go
+  go-web-nuxt:
+    build:
+      context: ./web
+      dockerfile: docker/node.Dockerfile
+      target: development
+    image: go-nuxt-web:dev
+    pull_policy: never
+    container_name: go-web-nuxt
+    init: true
+    restart: unless-stopped
+    environment:
+      NUXT_API_URL: http://go-app-nuxt:3000
+    volumes:
+      - ./web:/app
+      - web-node-modules:/app/node_modules
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-app-nuxt:
+        condition: service_started
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # Приложение на Go: отвечает на HTTP-запросы и кладёт задачи в очередь
+  go-app-nuxt:
+    build:
+      context: ./api
+      dockerfile: docker/go.Dockerfile
+      target: development
+    image: go-nuxt:dev
+    pull_policy: never
+    container_name: go-app-nuxt
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./api:/app
+      - go-modules:/go/pkg/mod
+      - go-build:/home/app/.cache/go-build
+    ports:
+      - "${APP_PORT:-3001}:3000"
+      - "127.0.0.1:${DEBUG_PORT:-2345}:2345"
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-postgres-nuxt:
+        condition: service_healthy
+      go-redis-nuxt:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/health/ready" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  # Worker — задачи из очереди и расписание, вторая программа из того же кода.
+  # Собирается отдельно и не зависит от перезапусков приложения
+  go-worker-nuxt:
+    image: go-nuxt:dev
+    pull_policy: never
+    container_name: go-worker-nuxt
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file: .env
+    volumes:
+      - ./api:/app
+      - go-modules:/go/pkg/mod
+      - go-build:/home/app/.cache/go-build
+    command: [ "air", "-c", ".air.worker.toml" ]
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-app-nuxt:
+        condition: service_started
+      go-postgres-nuxt:
+        condition: service_healthy
+      go-redis-nuxt:
+        condition: service_healthy
+
+  # База данных PostgreSQL
+  go-postgres-nuxt:
+    image: postgres:18.7-alpine
+    container_name: go-postgres-nuxt
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:${DB_FORWARD_PORT:-5432}:5432"
+    networks:
+      - go-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Redis — очередь задач Asynq
+  go-redis-nuxt:
+    image: redis:8.12.2-alpine
+    container_name: go-redis-nuxt
+    restart: unless-stopped
+    # noeviction: при нехватке памяти Redis откажет в записи, но не удалит задачи
+    command: [ "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD:-}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
+    volumes:
+      - redis-data:/data
+    ports:
+      - "127.0.0.1:${REDIS_FORWARD_PORT:-6379}:6379"
+    networks:
+      - go-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Только для разработки: интерфейс управления БД (pgAdmin)
+  go-pgadmin-nuxt:
+    image: dpage/pgadmin4:9.20
+    container_name: go-pgadmin-nuxt
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    ports:
+      - "127.0.0.1:${PGADMIN_PORT:-8080}:80"
+    networks:
+      - go-nuxt-network
+    healthcheck:
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/misc/ping" ]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      go-postgres-nuxt:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:
+  go-modules:
+  go-build:
+  web-node-modules:
+
+networks:
+  go-nuxt-network:
+    driver: bridge

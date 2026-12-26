@@ -1,0 +1,149 @@
+# Production. На сервере (Dokploy) используется только этот файл.
+# container_name не задан: так на одном сервере уживаются несколько окружений,
+# а worker можно запустить в нескольких копиях.
+
+x-go-env: &go-env
+  APP_ENV: production
+  PORT: 3000
+
+  DB_HOST: ${DB_HOST:?}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_DATABASE: ${DB_DATABASE:?}
+  DB_USERNAME: ${DB_USERNAME:?}
+  DB_PASSWORD: ${DB_PASSWORD:?}
+
+  REDIS_HOST: ${REDIS_HOST:?}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+
+services:
+  # Сайт на Nuxt — единственный сервис, на который указывает домен
+  go-web-nuxt:
+    build:
+      context: ./web
+      dockerfile: docker/node.Dockerfile
+      target: production
+    image: go-nuxt-web:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    environment:
+      # Читается при запуске: адрес API можно поменять без пересборки образа
+      NUXT_API_URL: ${NUXT_API_URL:-http://go-app-nuxt:3000}
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-app-nuxt:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Приложение на Go
+  go-app-nuxt:
+    build:
+      context: ./api
+      dockerfile: docker/go.Dockerfile
+      target: production
+    image: go-nuxt:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *go-env
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-migrate-nuxt:
+        condition: service_completed_successfully
+      go-redis-nuxt:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health/ready" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Worker — задачи из очереди и расписание
+  go-worker-nuxt:
+    image: go-nuxt:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    # Должно быть больше самой долгой задачи: иначе она прервётся на середине
+    stop_grace_period: 60s
+    environment:
+      <<: *go-env
+    command: [ "worker" ]
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-app-nuxt:
+        condition: service_healthy
+
+  # Миграции — выполняются один раз перед запуском новой версии и завершаются
+  go-migrate-nuxt:
+    image: go-nuxt:latest
+    pull_policy: never
+    init: true
+    restart: "no"
+    environment:
+      <<: *go-env
+    command: [ "migrate" ]
+    networks:
+      - go-nuxt-network
+    depends_on:
+      go-postgres-nuxt:
+        condition: service_healthy
+
+  # База данных PostgreSQL
+  go-postgres-nuxt:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data-prod:/var/lib/postgresql
+    networks:
+      - go-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Redis — очередь задач Asynq
+  go-redis-nuxt:
+    image: redis:8.12.2-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis-data-prod:/data
+    networks:
+      - go-nuxt-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres-data-prod:
+  redis-data-prod:
+
+networks:
+  go-nuxt-network:
+    driver: bridge
